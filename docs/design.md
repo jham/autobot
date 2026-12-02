@@ -94,11 +94,16 @@ For each head unit:
   swing passed through.
 - `binary_sensor.autobot_<id>_waiting`: on while the unit is calling but the outdoor unit is on
   the other side.
-- `select.autobot_<id>_vertical_vane` and `select.autobot_<id>_horizontal_vane`, for each vane
-  select the board has. Options and state are the board's, and changes go straight to the board.
-  Vanes don't change which side a unit needs, so the arbiter ignores them and autobot doesn't
-  save them. An entity the board marks disabled by default (esp105 does this for the horizontal
-  vane) starts disabled in Home Assistant too.
+- Every other entity the board has: its sensors, binary sensors, text sensors, switches,
+  buttons and selects. On esp105 that is the vane selects, compressor frequency, input power,
+  energy, runtime hours, stage, i-see, the Status LEDs switch, the restart buttons and the
+  diagnostics (Wi-Fi signal, uptime, module temperature, ESPHome version, IP address). Each keeps
+  the board's name, icon, device class, unit, category and disabled-by-default flag. State is
+  under `autobot/<id>/entity/<entity id>` and commands under `.../set` (`ON`/`OFF` for a switch,
+  `PRESS` for a button, an option for a select). Commands go straight to the board; the arbiter
+  only cares about the climate entity, and autobot doesn't save these. An entity that disappears
+  from the board (new firmware) is removed from Home Assistant. The board's outside air
+  temperature is the one exception: it shows on the outdoor unit instead (below).
 
 For each outdoor unit:
 

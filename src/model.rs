@@ -160,52 +160,67 @@ impl UnitCommand {
     }
 }
 
-/// One of a head unit's vane selects. Vanes pass straight through to the board; the arbiter
-/// never touches them.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Vane {
-    Vertical,
-    Horizontal,
+/// The kinds of board entity autobot mirrors. The climate entity isn't one: autobot shows its
+/// own in its place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Kind {
+    Sensor,
+    BinarySensor,
+    TextSensor,
+    Switch,
+    Button,
+    Select,
 }
 
-impl Vane {
-    pub const ALL: [Vane; 2] = [Vane::Vertical, Vane::Horizontal];
-
-    /// The board's entity id for it, also used in autobot's MQTT topics.
-    pub fn as_str(self) -> &'static str {
+impl Kind {
+    /// Home Assistant's name for the component (text sensors are plain sensors there).
+    pub fn component(self) -> &'static str {
         match self {
-            Vane::Vertical => "vertical_vane",
-            Vane::Horizontal => "horizontal_vane",
+            Kind::Sensor | Kind::TextSensor => "sensor",
+            Kind::BinarySensor => "binary_sensor",
+            Kind::Switch => "switch",
+            Kind::Button => "button",
+            Kind::Select => "select",
         }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Vane::Vertical => "Vertical vane",
-            Vane::Horizontal => "Horizontal vane",
-        }
-    }
-
-    pub fn from_id(s: &str) -> Option<Vane> {
-        Vane::ALL.into_iter().find(|v| v.as_str() == s)
     }
 }
 
-/// A select entity on the board.
+/// A board entity passed through unchanged, as the board lists it.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Select {
-    /// The current option, if the board has reported one.
-    pub state: Option<String>,
-    pub options: Vec<String>,
-    /// The board marks it disabled by default (not every head unit has one).
+pub struct Entity {
+    /// ESPHome object_id ("vertical_vane", "wi_fi_signal"); unique on the board.
+    pub id: String,
+    pub kind: Option<Kind>,
+    pub name: String,
+    pub icon: String,
+    pub device_class: String,
+    pub unit: String,
+    /// Sensor state class in Home Assistant's words ("measurement", ...), or empty.
+    pub state_class: String,
+    /// "config", "diagnostic", or empty.
+    pub category: String,
     pub disabled_by_default: bool,
+    /// Sensor decimals.
+    pub decimals: Option<u32>,
+    /// Select options.
+    pub options: Vec<String>,
 }
 
-/// What a board reports besides its climate entity. A vane missing from `vanes` means the board
-/// has no such select.
+/// A board entity's current value. Absent means unknown.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Value {
+    Number(f64),
+    Bool(bool),
+    Text(String),
+}
+
+/// Everything a board has besides its climate entity, in the order the board lists it.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Extras {
-    pub vanes: std::collections::BTreeMap<Vane, Select>,
-    /// Outside air temperature, as the outdoor unit reports it through this head unit.
+    pub entities: Vec<Entity>,
+    /// Current values by entity id.
+    pub values: std::collections::BTreeMap<String, Value>,
+    /// Outside air temperature, as the outdoor unit reports it through this head unit. Its
+    /// entity isn't in `entities`: it's shown on the outdoor unit instead.
     pub outside: Option<f64>,
 }

@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use autobot::config::Config;
-use autobot::model::{Action, Extras, Mode, Select, UnitCommand, UnitReport, Vane};
+use autobot::model::{Action, Entity, Extras, Kind, Mode, UnitCommand, UnitReport, Value};
 use autobot::service::{Backend, Change, Frontend, OutdoorState, Service, VirtualState};
 
 #[derive(Default)]
@@ -10,7 +10,7 @@ struct FakeState {
     report: UnitReport,
     sent: Vec<UnitCommand>,
     extras: Extras,
-    vanes_set: Vec<(Vane, String)>,
+    commands: Vec<(String, String)>,
 }
 
 /// A head unit whose report the test sets and whose commands the test reads back.
@@ -27,8 +27,8 @@ impl Fake {
     fn set_extras(&self, x: Extras) {
         self.0.lock().unwrap().extras = x;
     }
-    fn vanes_set(&self) -> Vec<(Vane, String)> {
-        self.0.lock().unwrap().vanes_set.clone()
+    fn commands(&self) -> Vec<(String, String)> {
+        self.0.lock().unwrap().commands.clone()
     }
 }
 
@@ -49,12 +49,9 @@ impl Backend for Fake {
     fn extras(&self) -> Extras {
         self.0.lock().unwrap().extras.clone()
     }
-    fn set_vane(&mut self, vane: Vane, option: &str) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .vanes_set
-            .push((vane, option.to_string()));
+    fn command(&mut self, entity: &str, payload: &str) -> bool {
+        let mut st = self.0.lock().unwrap();
+        st.commands.push((entity.to_string(), payload.to_string()));
         true
     }
 }
@@ -333,34 +330,44 @@ fn reconnecting_unit_gets_the_command_again_instead_of_being_adopted() {
 }
 
 #[test]
-fn vanes_pass_straight_through() {
+fn other_entities_pass_straight_through() {
     let r = rig();
     let mut svc = r.service();
     r.bedroom
         .set(report(Mode::Heat, Action::Heating, 19.0, Some(21.0)));
     r.office
         .set(report(Mode::Heat, Action::Idle, 21.0, Some(21.0)));
-    let vane = Select {
-        state: Some("AUTO".into()),
+    let vane = Entity {
+        id: "vertical_vane".into(),
+        kind: Some(Kind::Select),
+        name: "Vertical vane".into(),
         options: vec!["AUTO".into(), "1".into(), "SWING".into()],
-        disabled_by_default: false,
+        ..Default::default()
     };
     r.bedroom.set_extras(Extras {
-        vanes: [(Vane::Vertical, vane.clone())].into(),
+        entities: vec![vane.clone()],
+        values: [("vertical_vane".to_string(), Value::Text("AUTO".into()))].into(),
         outside: None,
     });
     svc.step(0.0);
     let before = svc.requests["bedroom"].clone();
-    assert_eq!(
-        r.shown.0.lock().unwrap()["bedroom"].vanes[&Vane::Vertical],
-        vane
-    );
-    assert!(r.shown.0.lock().unwrap()["office"].vanes.is_empty());
+    {
+        let shown = r.shown.0.lock().unwrap();
+        assert_eq!(shown["bedroom"].entities, [vane]);
+        assert_eq!(
+            shown["bedroom"].values["vertical_vane"],
+            Value::Text("AUTO".into())
+        );
+        assert!(shown["office"].entities.is_empty());
+    }
 
-    svc.apply("bedroom", Change::Vane(Vane::Vertical, "SWING".into()));
+    svc.apply(
+        "bedroom",
+        Change::Entity("vertical_vane".into(), "SWING".into()),
+    );
     assert_eq!(
-        r.bedroom.vanes_set(),
-        [(Vane::Vertical, "SWING".to_string())]
+        r.bedroom.commands(),
+        [("vertical_vane".to_string(), "SWING".to_string())]
     );
     // Not part of the request, so not saved and not arbitrated.
     assert_eq!(svc.requests["bedroom"], before);

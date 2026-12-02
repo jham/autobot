@@ -8,7 +8,7 @@ use tracing::{info, warn};
 
 use crate::arbiter::{GroupArbiter, StepResult, adopt_external};
 use crate::config::Config;
-use crate::model::{Action, Extras, Mode, Select, UnitCommand, UnitReport, UnitRequest, Vane};
+use crate::model::{Action, Entity, Extras, Mode, UnitCommand, UnitReport, UnitRequest, Value};
 
 /// What a frontend shows for one virtual unit.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,8 +20,9 @@ pub struct VirtualState {
     pub waiting: bool,
     pub fan_modes: Vec<String>,
     pub swing_modes: Vec<String>,
-    /// The vanes the board has. Passed through as the board reports them.
-    pub vanes: BTreeMap<Vane, Select>,
+    /// The board's other entities and their values, passed through as the board reports them.
+    pub entities: Vec<Entity>,
+    pub values: BTreeMap<String, Value>,
 }
 
 /// What a frontend shows for one outdoor unit.
@@ -39,12 +40,13 @@ pub trait Backend: Send {
     fn swing_modes(&self) -> Vec<String>;
     /// Send a command. Returns false if the head unit isn't connected.
     fn send(&mut self, cmd: &UnitCommand) -> bool;
-    /// Vanes and sensors besides the climate entity.
+    /// The board's entities besides its climate entity.
     fn extras(&self) -> Extras {
         Extras::default()
     }
-    /// Set a vane. Returns false if the head unit isn't connected or has no such option.
-    fn set_vane(&mut self, _vane: Vane, _option: &str) -> bool {
+    /// Operate a switch ("ON"/"OFF"), button ("PRESS") or select (an option) on the board.
+    /// Returns false if the head unit isn't connected or the entity doesn't take that payload.
+    fn command(&mut self, _entity: &str, _payload: &str) -> bool {
         false
     }
 }
@@ -64,8 +66,9 @@ pub enum Change {
     High(f64),
     Fan(String),
     Swing(String),
-    /// Goes straight to the head unit: vanes don't affect which side a unit needs.
-    Vane(Vane, String),
+    /// A command for one of the board's other entities (entity id, payload). Goes straight to
+    /// the head unit: nothing but the climate entity matters to the arbiter.
+    Entity(String, String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -187,12 +190,14 @@ impl Service {
         let Some(old) = self.requests.get(uid).cloned() else {
             return;
         };
-        if let Change::Vane(v, option) = change {
+        if let Change::Entity(entity, payload) = change {
             let be = self.backends.get_mut(uid).expect("backend");
-            if be.set_vane(v, &option) {
-                info!("{uid}: {} {option}", v.as_str());
+            if be.command(&entity, &payload) {
+                info!("{uid}: {entity} {payload}");
             } else {
-                warn!("{uid}: can't set {} to {option:?} now", v.as_str());
+                warn!(
+                    "{uid}: not sent: {entity:?} doesn't take {payload:?}, or the board is offline"
+                );
             }
             return;
         }
@@ -206,7 +211,7 @@ impl Service {
             Change::High(t) => req.high = t,
             Change::Fan(f) => req.fan = Some(f),
             Change::Swing(s) => req.swing = Some(s),
-            Change::Vane(..) => unreachable!("handled above"),
+            Change::Entity(..) => unreachable!("handled above"),
         }
         let req = self.normalize(req, moved_low);
         if req != old {
@@ -377,6 +382,7 @@ impl Service {
                     self.deliver(uid, cmd, now);
                 }
                 let be = &self.backends[uid];
+                let extras = be.extras();
                 let rep = &reps[uid];
                 let vs = VirtualState {
                     available: rep.available,
@@ -386,7 +392,8 @@ impl Service {
                     waiting: st.waiting,
                     fan_modes: be.fan_modes(),
                     swing_modes: be.swing_modes(),
-                    vanes: be.extras().vanes,
+                    entities: extras.entities,
+                    values: extras.values,
                 };
                 for f in &mut self.frontends {
                     f.publish_unit(uid, &vs);

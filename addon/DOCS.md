@@ -57,5 +57,7 @@ entry to change them just for that unit.
 
 Each outdoor unit also gets a **Mode** sensor (`heat`, `cool`, `changing to …`) and, once a
 head unit reports one, an **Outside temperature** sensor. Each head unit gets a **Waiting for
-outdoor unit** sensor and a **Vertical vane** select (and **Horizontal vane**, disabled by
-default, for units that have one). Vane changes go straight to the head unit.
+outdoor unit** sensor, and every other entity its board has: the vane selects, the energy and
+compressor sensors, the Status LEDs switch, the restart buttons and the diagnostics. They keep the
+board's names, and the ones the board hides by default start disabled. Changes to them go
+straight to the board.

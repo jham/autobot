@@ -11,24 +11,155 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use esphome_client::EspHomeClient;
 use esphome_client::types::{
-    ClimateAction, ClimateCommandRequest, ClimateFanMode, ClimateMode, ClimateStateResponse,
-    ClimateSwingMode, DisconnectResponse, EspHomeMessage, ListEntitiesClimateResponse,
-    ListEntitiesRequest, PingRequest, SelectCommandRequest, SubscribeStatesRequest,
+    ButtonCommandRequest, ClimateAction, ClimateCommandRequest, ClimateFanMode, ClimateMode,
+    ClimateStateResponse, ClimateSwingMode, DisconnectResponse, EspHomeMessage,
+    ListEntitiesClimateResponse, ListEntitiesRequest, PingRequest, SelectCommandRequest,
+    SubscribeStatesRequest, SwitchCommandRequest,
 };
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use crate::config::UnitConfig;
-use crate::model::{Action, Extras, Mode, Select, UnitCommand, UnitReport, Vane};
+use crate::model::{Action, Entity, Extras, Kind, Mode, UnitCommand, UnitReport, Value};
 use crate::service::{Backend, Event};
 
 /// The board's outside air temperature sensor (cn105's `outside_air_temperature_sensor`).
 const OUTSIDE: &str = "outside_air_temperature";
 
 /// Whether a listed entity is the one called `want` (an ESPHome object_id such as
-/// "vertical_vane"). Newer ESPHome sends an empty object_id, so the name counts too.
+/// "heat_pump"). Newer ESPHome sends an empty object_id, so the name counts too.
 fn is_entity(object_id: &str, name: &str, want: &str) -> bool {
     object_id == want || name.eq_ignore_ascii_case(want) || slug(name) == want
+}
+
+/// An entity's id: its object_id, or the one ESPHome would make from its name.
+fn entity_id(object_id: &str, name: &str) -> String {
+    if object_id.is_empty() {
+        slug(name)
+    } else {
+        object_id.to_string()
+    }
+}
+
+fn category(c: i32) -> String {
+    match c {
+        1 => "config",
+        2 => "diagnostic",
+        _ => "",
+    }
+    .into()
+}
+
+fn state_class(c: i32) -> String {
+    match c {
+        1 | 4 => "measurement",
+        2 => "total_increasing",
+        3 => "total",
+        _ => "",
+    }
+    .into()
+}
+
+/// The fields every entity listing has.
+macro_rules! entity {
+    ($m:expr, $kind:expr) => {
+        Entity {
+            id: entity_id(&$m.object_id, &$m.name),
+            kind: Some($kind),
+            name: $m.name.clone(),
+            icon: $m.icon.clone(),
+            category: category($m.entity_category),
+            disabled_by_default: $m.disabled_by_default,
+            ..Default::default()
+        }
+    };
+}
+
+/// The entity a listing describes, if autobot mirrors that kind.
+fn entity_from(msg: &EspHomeMessage) -> Option<(u32, Entity)> {
+    Some(match msg {
+        EspHomeMessage::ListEntitiesSensorResponse(m) => (
+            m.key,
+            Entity {
+                device_class: m.device_class.clone(),
+                unit: m.unit_of_measurement.clone(),
+                state_class: state_class(m.state_class),
+                decimals: u32::try_from(m.accuracy_decimals).ok(),
+                ..entity!(m, Kind::Sensor)
+            },
+        ),
+        EspHomeMessage::ListEntitiesBinarySensorResponse(m) => (
+            m.key,
+            Entity {
+                device_class: m.device_class.clone(),
+                ..entity!(m, Kind::BinarySensor)
+            },
+        ),
+        EspHomeMessage::ListEntitiesTextSensorResponse(m) => (
+            m.key,
+            Entity {
+                device_class: m.device_class.clone(),
+                ..entity!(m, Kind::TextSensor)
+            },
+        ),
+        EspHomeMessage::ListEntitiesSwitchResponse(m) => (
+            m.key,
+            Entity {
+                device_class: m.device_class.clone(),
+                ..entity!(m, Kind::Switch)
+            },
+        ),
+        EspHomeMessage::ListEntitiesButtonResponse(m) => (
+            m.key,
+            Entity {
+                device_class: m.device_class.clone(),
+                ..entity!(m, Kind::Button)
+            },
+        ),
+        EspHomeMessage::ListEntitiesSelectResponse(m) => (
+            m.key,
+            Entity {
+                options: m.options.clone(),
+                ..entity!(m, Kind::Select)
+            },
+        ),
+        _ => return None,
+    })
+}
+
+/// A state message's key and value (`None`: the board doesn't know it yet).
+fn value_from(msg: &EspHomeMessage) -> Option<(u32, Option<Value>)> {
+    Some(match msg {
+        EspHomeMessage::SensorStateResponse(m) => (
+            m.key,
+            finite(m.state)
+                .filter(|_| !m.missing_state)
+                .map(Value::Number),
+        ),
+        EspHomeMessage::BinarySensorStateResponse(m) => {
+            (m.key, (!m.missing_state).then_some(Value::Bool(m.state)))
+        }
+        EspHomeMessage::TextSensorStateResponse(m) => (
+            m.key,
+            (!m.missing_state).then(|| Value::Text(m.state.clone())),
+        ),
+        EspHomeMessage::SwitchStateResponse(m) => (m.key, Some(Value::Bool(m.state))),
+        EspHomeMessage::SelectStateResponse(m) => (
+            m.key,
+            (!m.missing_state).then(|| Value::Text(m.state.clone())),
+        ),
+        _ => return None,
+    })
+}
+
+/// Check a command payload against what the entity takes.
+fn command_ok(e: &Entity, payload: &str) -> bool {
+    match e.kind {
+        Some(Kind::Switch) => matches!(payload, "ON" | "OFF"),
+        Some(Kind::Button) => payload == "PRESS",
+        Some(Kind::Select) => e.options.iter().any(|o| o == payload),
+        _ => false,
+    }
 }
 
 const PING_EVERY: Duration = Duration::from_secs(20);
@@ -169,7 +300,8 @@ struct Modes {
 
 enum Command {
     Climate(UnitCommand),
-    Vane(Vane, String),
+    /// Entity id and an already-checked payload.
+    Entity(String, String),
 }
 
 /// One esp105 board. Keeps a connection open in a background task, reconnecting with backoff.
@@ -231,19 +363,18 @@ impl Backend for EspHomeUnit {
         self.extras.lock().expect("extras").clone()
     }
 
-    fn set_vane(&mut self, vane: Vane, option: &str) -> bool {
-        let known = self
+    fn command(&mut self, entity: &str, payload: &str) -> bool {
+        let ok = self
             .extras
             .lock()
             .expect("extras")
-            .vanes
-            .get(&vane)
-            .is_some_and(|s| s.options.iter().any(|o| o == option));
-        known
-            && self.report.borrow().available
+            .entities
+            .iter()
+            .any(|e| e.id == entity && command_ok(e, payload));
+        ok && self.report.borrow().available
             && self
                 .commands
-                .send(Command::Vane(vane, option.to_string()))
+                .send(Command::Entity(entity.to_string(), payload.to_string()))
                 .is_ok()
     }
 }
@@ -280,12 +411,10 @@ async fn run(
         }
         report.send_replace(UnitReport::default());
         {
-            // Keep the options, so the entities stay put while the board is away.
+            // Keep the entity list, so the entities stay put while the board is away.
             let mut x = extras.lock().expect("extras");
             x.outside = None;
-            for s in x.vanes.values_mut() {
-                s.state = None;
-            }
+            x.values.clear();
         }
         let _ = wake.send(Event::Wake);
         // Commands queued while the link was down are stale; the service resends what it wants.
@@ -332,44 +461,37 @@ async fn session(
 
     client.try_write(ListEntitiesRequest {}).await?;
     let mut climates: Vec<ListEntitiesClimateResponse> = Vec::new();
-    // Select key -> vane, and the vanes' options.
-    let mut vane_keys: BTreeMap<u32, Vane> = BTreeMap::new();
-    let mut vanes: BTreeMap<Vane, Select> = BTreeMap::new();
+    // Everything else the board has, by key. The outside temperature is kept apart.
+    let mut entities: Vec<Entity> = Vec::new();
+    let mut keys: BTreeMap<u32, (String, Kind)> = BTreeMap::new();
     let mut outside_key = None;
     loop {
-        match tokio::time::timeout(Duration::from_secs(30), client.try_read())
+        let msg = tokio::time::timeout(Duration::from_secs(30), client.try_read())
             .await
-            .context("listing entities")??
-        {
+            .context("listing entities")??;
+        match msg {
             EspHomeMessage::ListEntitiesClimateResponse(c) => climates.push(c),
-            EspHomeMessage::ListEntitiesSelectResponse(s) => {
-                if let Some(v) = Vane::ALL
-                    .into_iter()
-                    .find(|v| is_entity(&s.object_id, &s.name, v.as_str()))
-                {
-                    vane_keys.insert(s.key, v);
-                    vanes.insert(
-                        v,
-                        Select {
-                            state: None,
-                            options: s.options,
-                            disabled_by_default: s.disabled_by_default,
-                        },
-                    );
+            EspHomeMessage::ListEntitiesDoneResponse(_) => break,
+            msg => {
+                if let Some((key, e)) = entity_from(&msg) {
+                    if e.kind == Some(Kind::Sensor) && e.id == OUTSIDE {
+                        outside_key = Some(key);
+                    } else if keys.values().any(|(id, _)| *id == e.id) {
+                        warn!(
+                            "{}: two entities called {:?}; mirroring the first",
+                            cfg.id, e.id
+                        );
+                    } else {
+                        keys.insert(key, (e.id.clone(), e.kind.expect("kind")));
+                        entities.push(e);
+                    }
                 }
             }
-            EspHomeMessage::ListEntitiesSensorResponse(s)
-                if is_entity(&s.object_id, &s.name, OUTSIDE) =>
-            {
-                outside_key = Some(s.key);
-            }
-            EspHomeMessage::ListEntitiesDoneResponse(_) => break,
-            _ => {}
         }
     }
     *extras.lock().expect("extras") = Extras {
-        vanes,
-        outside: None,
+        entities,
+        ..Default::default()
     };
     if let Some(want) = &cfg.climate {
         // Newer ESPHome sends an empty object_id, so match the name too ("Heat pump" or "heat_pump").
@@ -436,37 +558,52 @@ async fn session(
                         report.send_replace(r);
                         let _ = wake.send(Event::Wake);
                     }
-                    EspHomeMessage::SelectStateResponse(s) => {
-                        let Some(v) = vane_keys.get(&s.key) else { continue };
-                        let state = (!s.missing_state).then_some(s.state);
-                        if let Some(sel) = extras.lock().expect("extras").vanes.get_mut(v) {
-                            sel.state = state;
-                        }
-                        let _ = wake.send(Event::Wake);
-                    }
-                    EspHomeMessage::SensorStateResponse(s) if Some(s.key) == outside_key => {
-                        let t = finite(s.state).filter(|_| !s.missing_state);
-                        let mut x = extras.lock().expect("extras");
-                        if x.outside != t {
-                            x.outside = t;
-                            drop(x);
-                            let _ = wake.send(Event::Wake);
-                        }
-                    }
                     EspHomeMessage::DisconnectRequest(_) => {
                         let _ = writer.try_write(DisconnectResponse {}).await;
                         return Ok(());
                     }
-                    _ => {}
+                    msg => {
+                        let Some((k, v)) = value_from(&msg) else { continue };
+                        let mut x = extras.lock().expect("extras");
+                        let changed = if Some(k) == outside_key {
+                            let t = match v {
+                                Some(Value::Number(t)) => Some(t),
+                                _ => None,
+                            };
+                            std::mem::replace(&mut x.outside, t) != t
+                        } else if let Some((id, _)) = keys.get(&k) {
+                            match v {
+                                Some(v) => x.values.insert(id.clone(), v.clone()) != Some(v),
+                                None => x.values.remove(id).is_some(),
+                            }
+                        } else {
+                            false
+                        };
+                        drop(x);
+                        if changed {
+                            let _ = wake.send(Event::Wake);
+                        }
+                    }
                 }
             }
             Some(cmd) = commands.recv() => match cmd {
                 Command::Climate(cmd) => writer.try_write(command_to(key, &cmd)).await?,
-                Command::Vane(v, option) => {
-                    if let Some((&k, _)) = vane_keys.iter().find(|(_, x)| **x == v) {
-                        writer
-                            .try_write(SelectCommandRequest { key: k, state: option, ..Default::default() })
-                            .await?;
+                Command::Entity(id, payload) => {
+                    let Some((&key, (_, kind))) = keys.iter().find(|(_, (x, _))| *x == id) else {
+                        continue;
+                    };
+                    match kind {
+                        Kind::Switch => {
+                            let state = payload == "ON";
+                            writer.try_write(SwitchCommandRequest { key, state, ..Default::default() }).await?;
+                        }
+                        Kind::Button => {
+                            writer.try_write(ButtonCommandRequest { key, ..Default::default() }).await?;
+                        }
+                        Kind::Select => {
+                            writer.try_write(SelectCommandRequest { key, state: payload, ..Default::default() }).await?;
+                        }
+                        _ => {}
                     }
                 }
             },
@@ -511,9 +648,62 @@ mod tests {
     #[test]
     fn slugs_match_esphome() {
         assert_eq!(slug("Heat pump"), "heat_pump");
-        assert!(is_entity("", "Vertical vane", Vane::Vertical.as_str()));
-        assert!(is_entity("", "Outside air temperature", OUTSIDE));
-        assert!(!is_entity("", "Horizontal vane", Vane::Vertical.as_str()));
+        assert_eq!(entity_id("", "Wi-Fi signal"), "wi_fi_signal");
+        assert_eq!(entity_id("", "Outside air temperature"), OUTSIDE);
+        assert_eq!(entity_id("rssi", "Wi-Fi signal"), "rssi");
+    }
+
+    #[test]
+    fn listings_become_entities() {
+        use esphome_client::types::{ListEntitiesSelectResponse, ListEntitiesSensorResponse};
+        let (k, e) = entity_from(&EspHomeMessage::ListEntitiesSensorResponse(
+            ListEntitiesSensorResponse {
+                key: 9,
+                name: "Compressor frequency".into(),
+                unit_of_measurement: "Hz".into(),
+                accuracy_decimals: 0,
+                state_class: 1,
+                entity_category: 2,
+                disabled_by_default: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert_eq!(
+            (k, e.id.as_str(), e.kind),
+            (9, "compressor_frequency", Some(Kind::Sensor))
+        );
+        assert_eq!(
+            (
+                e.unit.as_str(),
+                e.state_class.as_str(),
+                e.category.as_str(),
+                e.decimals
+            ),
+            ("Hz", "measurement", "diagnostic", Some(0))
+        );
+        assert!(e.disabled_by_default);
+
+        let (_, vane) = entity_from(&EspHomeMessage::ListEntitiesSelectResponse(
+            ListEntitiesSelectResponse {
+                name: "Vertical vane".into(),
+                options: vec!["AUTO".into(), "SWING".into()],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+        assert!(command_ok(&vane, "SWING"));
+        assert!(!command_ok(&vane, "sideways"));
+        let switch = Entity {
+            kind: Some(Kind::Switch),
+            ..Default::default()
+        };
+        assert!(command_ok(&switch, "ON") && !command_ok(&switch, "PRESS"));
+        let sensor = Entity {
+            kind: Some(Kind::Sensor),
+            ..Default::default()
+        };
+        assert!(!command_ok(&sensor, "1"));
     }
 
     #[test]

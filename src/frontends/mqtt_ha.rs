@@ -2,9 +2,10 @@
 //!
 //! Each virtual unit offers off / heat / cool / heat_cool / dry / fan_only. `heat_cool` is
 //! autobot's AUTO: a low and a high setpoint, with autobot choosing heat or cool in step with the
-//! rest of the outdoor unit. Each head unit also gets a select per vane its board has, passed
-//! straight through. Each outdoor unit gets a sensor showing which side it is on, and an outside
-//! temperature sensor once one of its head units reports one.
+//! rest of the outdoor unit. Every other entity on the board (sensors, switches, buttons, the
+//! vane selects, ...) is passed straight through under `<base>/<unit>/entity/<id>`. Each outdoor
+//! unit gets a sensor showing which side it is on, and an outside temperature sensor once one of
+//! its head units reports one.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -16,7 +17,7 @@ use tokio::sync::mpsc;
 use tracing::{info, warn};
 
 use crate::config::{Config, MqttConfig, OutdoorConfig, UnitConfig};
-use crate::model::{Mode, Vane};
+use crate::model::{Entity, Kind, Mode, Value};
 use crate::service::{Change, Event, Frontend, OutdoorState, VirtualState};
 
 const HA_MODES: [(Mode, &str); 6] = [
@@ -43,6 +44,53 @@ fn mode_from_ha(s: &str) -> Option<Mode> {
     HA_MODES.iter().find(|(_, v)| *v == s).map(|(k, _)| *k)
 }
 
+/// An entity value as Home Assistant's MQTT entities take it. "None" means unknown.
+fn entity_payload(e: &Entity, v: Option<&Value>) -> String {
+    match v {
+        None => "None".into(),
+        Some(Value::Number(x)) => match e.decimals {
+            Some(d) => format!("{x:.*}", d as usize),
+            None => x.to_string(),
+        },
+        Some(Value::Bool(b)) => if *b { "ON" } else { "OFF" }.into(),
+        Some(Value::Text(t)) => t.clone(),
+    }
+}
+
+/// Discovery config for a passed-through entity, minus device and availability.
+fn entity_config(e: &Entity, state: &str, command: &str) -> serde_json::Value {
+    let mut c = json!({ "name": e.name, "enabled_by_default": !e.disabled_by_default });
+    let mut set = |k: &str, v: &str| {
+        if !v.is_empty() {
+            c[k] = v.into();
+        }
+    };
+    set("icon", &e.icon);
+    set("device_class", &e.device_class);
+    set("entity_category", &e.category);
+    match e.kind {
+        Some(Kind::Sensor) => {
+            set("unit_of_measurement", &e.unit);
+            set("state_class", &e.state_class);
+            set("state_topic", state);
+        }
+        Some(Kind::BinarySensor | Kind::TextSensor) => set("state_topic", state),
+        Some(Kind::Switch | Kind::Select) => {
+            set("state_topic", state);
+            set("command_topic", command);
+        }
+        Some(Kind::Button) => set("command_topic", command),
+        None => {}
+    }
+    if e.kind == Some(Kind::Select) {
+        c["options"] = json!(e.options);
+    }
+    if let (Some(Kind::Sensor), Some(d)) = (e.kind, e.decimals) {
+        c["suggested_display_precision"] = d.into();
+    }
+    c
+}
+
 fn num(x: Option<f64>) -> String {
     x.map(|v| format!("{v:.1}")).unwrap_or_default()
 }
@@ -50,6 +98,13 @@ fn num(x: Option<f64>) -> String {
 /// Parse a command topic (`<base>/<unit>/<field>/set`) and payload into a change.
 pub fn parse_command(base: &str, topic: &str, payload: &str) -> Option<(String, Change)> {
     let rest = topic.strip_prefix(base)?.strip_prefix('/')?;
+    // <unit>/entity/<id>/set: one of the board's other entities.
+    if let [uid, "entity", id, "set"] = rest.split('/').collect::<Vec<_>>()[..] {
+        return Some((
+            uid.to_string(),
+            Change::Entity(id.to_string(), payload.trim().to_string()),
+        ));
+    }
     let mut parts = rest.split('/');
     let (uid, what, set) = (parts.next()?, parts.next()?, parts.next()?);
     if set != "set" || parts.next().is_some() {
@@ -63,9 +118,13 @@ pub fn parse_command(base: &str, topic: &str, payload: &str) -> Option<(String, 
         "high" => Change::High(payload.parse().ok()?),
         "fan" => Change::Fan(payload.to_string()),
         "swing" => Change::Swing(payload.to_string()),
-        other => Change::Vane(Vane::from_id(other)?, payload.to_string()),
+        _ => return None,
     };
     Some((uid.to_string(), change))
+}
+
+fn entity_config_topic(prefix: &str, uid: &str, kind: Kind, id: &str) -> String {
+    format!("{prefix}/{}/autobot_{uid}_{id}/config", kind.component())
 }
 
 struct Publisher {
@@ -87,8 +146,8 @@ struct Publisher {
 struct UnitMeta {
     fan_modes: Vec<String>,
     swing_modes: Vec<String>,
-    /// Options and whether HA should enable it by default, per vane the board has.
-    vanes: BTreeMap<Vane, (Vec<String>, bool)>,
+    /// The board's other entities.
+    entities: Vec<Entity>,
 }
 
 impl Publisher {
@@ -170,24 +229,17 @@ impl Publisher {
             format!("{p}/binary_sensor/autobot_{uid}_waiting/config"),
             waiting.to_string(),
         );
-        for (v, (options, enabled)) in meta.vanes {
-            let config = json!({
-                "name": v.label(),
-                "unique_id": format!("autobot_{uid}_{}", v.as_str()),
-                "device": {"identifiers": [format!("autobot_{uid}")]},
-                "availability": [{"topic": self.t(&["status"])}, {"topic": t(&["availability"])}],
-                "availability_mode": "all",
-                "options": options,
-                "state_topic": t(&[v.as_str()]),
-                "command_topic": t(&[v.as_str(), "set"]),
-                "enabled_by_default": enabled,
-                "icon": match v {
-                    Vane::Vertical => "mdi:arrow-up-down",
-                    Vane::Horizontal => "mdi:arrow-left-right",
-                },
-            });
+        for e in &meta.entities {
+            let Some(kind) = e.kind else { continue };
+            let mut config =
+                entity_config(e, &t(&["entity", &e.id]), &t(&["entity", &e.id, "set"]));
+            config["unique_id"] = format!("autobot_{uid}_{}", e.id).into();
+            config["device"] = json!({"identifiers": [format!("autobot_{uid}")]});
+            config["availability"] =
+                json!([{"topic": self.t(&["status"])}, {"topic": t(&["availability"])}]);
+            config["availability_mode"] = "all".into();
             self.put(
-                format!("{p}/select/autobot_{uid}_{}/config", v.as_str()),
+                entity_config_topic(&p, uid, kind, &e.id),
                 config.to_string(),
             );
         }
@@ -279,13 +331,14 @@ impl MqttHomeAssistant {
         tokio::spawn(async move {
             let ha_status = format!("{}/status", mqtt.discovery_prefix);
             let commands = format!("{}/+/+/set", mqtt.base_topic);
+            let entity_commands = format!("{}/+/entity/+/set", mqtt.base_topic);
             let mut delay = Duration::from_secs(2);
             loop {
                 match eventloop.poll().await {
                     Ok(MqttEvent::Incoming(Packet::ConnAck(_))) => {
                         info!("mqtt: connected to {}:{}", mqtt.host, mqtt.port);
                         delay = Duration::from_secs(2);
-                        for topic in [&commands, &ha_status] {
+                        for topic in [&commands, &entity_commands, &ha_status] {
                             if let Err(e) = client.try_subscribe(topic, QoS::AtLeastOnce) {
                                 warn!("mqtt: subscribing to {topic}: {e}");
                             }
@@ -352,22 +405,40 @@ impl Frontend for MqttHomeAssistant {
         let meta = UnitMeta {
             fan_modes: s.fan_modes.clone(),
             swing_modes: s.swing_modes.clone(),
-            vanes: s
-                .vanes
-                .iter()
-                .map(|(v, sel)| (*v, (sel.options.clone(), !sel.disabled_by_default)))
-                .collect(),
+            entities: s.entities.clone(),
         };
         if p.meta.get(uid) != Some(&meta) {
+            // Entities the board no longer has (new firmware): an empty config removes them.
+            let prefix = p.m.discovery_prefix.clone();
+            let gone: Vec<(Kind, String)> = p
+                .meta
+                .get(uid)
+                .map(|old| {
+                    old.entities
+                        .iter()
+                        .filter(|o| {
+                            !meta
+                                .entities
+                                .iter()
+                                .any(|e| e.id == o.id && e.kind == o.kind)
+                        })
+                        .filter_map(|o| Some((o.kind?, o.id.clone())))
+                        .collect()
+                })
+                .unwrap_or_default();
+            for (kind, id) in gone {
+                p.put(entity_config_topic(&prefix, uid, kind, &id), String::new());
+            }
             p.meta.insert(uid.to_string(), meta);
             p.discover_unit(uid);
         }
         for (topic, payload) in topics {
             p.put(topic, payload);
         }
-        for (v, sel) in &s.vanes {
-            if let Some(state) = &sel.state {
-                p.put(t(v.as_str()), state.clone());
+        for e in &s.entities {
+            if e.kind != Some(Kind::Button) {
+                let payload = entity_payload(e, s.values.get(&e.id));
+                p.put(t(&format!("entity/{}", e.id)), payload);
             }
         }
     }
@@ -414,6 +485,45 @@ mod tests {
     use super::*;
 
     #[test]
+    fn entity_configs_and_payloads() {
+        let sensor = Entity {
+            id: "compressor_frequency".into(),
+            kind: Some(Kind::Sensor),
+            name: "Compressor frequency".into(),
+            unit: "Hz".into(),
+            state_class: "measurement".into(),
+            category: "diagnostic".into(),
+            disabled_by_default: true,
+            decimals: Some(0),
+            ..Default::default()
+        };
+        let c = entity_config(&sensor, "s", "c");
+        assert_eq!(c["unit_of_measurement"], "Hz");
+        assert_eq!(c["entity_category"], "diagnostic");
+        assert_eq!(c["enabled_by_default"], false);
+        assert!(c.get("command_topic").is_none() && c.get("device_class").is_none());
+        assert_eq!(entity_payload(&sensor, Some(&Value::Number(41.6))), "42");
+        assert_eq!(entity_payload(&sensor, None), "None");
+
+        let button = Entity {
+            kind: Some(Kind::Button),
+            name: "Restart".into(),
+            ..Default::default()
+        };
+        let c = entity_config(&button, "s", "c");
+        assert_eq!(
+            (c["command_topic"].as_str(), c.get("state_topic")),
+            (Some("c"), None)
+        );
+
+        let switch = Entity {
+            kind: Some(Kind::Switch),
+            ..Default::default()
+        };
+        assert_eq!(entity_payload(&switch, Some(&Value::Bool(true))), "ON");
+    }
+
+    #[test]
     fn parses_commands() {
         assert_eq!(
             parse_command("autobot", "autobot/office/mode/set", "heat_cool"),
@@ -428,11 +538,19 @@ mod tests {
             Some(("office".into(), Change::Fan("quiet".into())))
         );
         assert_eq!(
-            parse_command("autobot", "autobot/office/vertical_vane/set", "SWING"),
+            parse_command(
+                "autobot",
+                "autobot/office/entity/vertical_vane/set",
+                "SWING"
+            ),
             Some((
                 "office".into(),
-                Change::Vane(Vane::Vertical, "SWING".into())
+                Change::Entity("vertical_vane".into(), "SWING".into())
             ))
+        );
+        assert_eq!(
+            parse_command("autobot", "autobot/office/vertical_vane/set", "SWING"),
+            None
         );
         assert_eq!(
             parse_command("autobot", "autobot/office/mode/set", "bogus"),

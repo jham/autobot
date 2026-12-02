@@ -3,24 +3,57 @@
 ## Pieces
 
 ```
- Home Assistant ──MQTT──┐                       ┌── esp105 (ESPHome API) ── head unit 1 ─┐
- Matter (planned) ──────┤  frontends  service   │                                         ├─ outdoor unit
-                        └──────────── arbiter ──┼── esp105 (ESPHome API) ── head unit 2 ─┘
-                                                └── ...
+ user ─► autobot climate ─► arbiter ─► ESPHome climate ─► esp105 ─► head unit ─► outdoor unit
+         (per room)         (per        (hidden; driven
+                            outdoor     with climate
+                            unit)       services)
 ```
 
-- **Frontends** show one virtual unit per head unit and pass user changes to
-  `Service::apply()`. A virtual unit holds a `UnitRequest`: mode, a single `target` for
-  HEAT, COOL and DRY, `low` and `high` for AUTO, and fan and swing.
-- **Backends** keep a `UnitReport` per head unit (mode, action, room temperature, setpoint) and
-  carry out `UnitCommand`s. A backend never receives AUTO.
-- **The service** runs every `tick` seconds, and also whenever a report or request changes. It
-  steps one `GroupArbiter` per outdoor unit. It sends a command only when the command changes,
-  or when the head unit still doesn't match it after `adopt_after` seconds.
-- **The arbiter** (`src/arbiter.rs`) holds all the policy. It does no I/O and reads no clock, so the
-  tests can step it through hours of simulated time.
+autobot is a Home Assistant integration. It never talks to the boards itself: Home Assistant's
+ESPHome integration does, and autobot drives the climate entity that integration creates for each
+board.
+
+- **A config entry per outdoor unit** lists the climate entities of its head units, and holds the
+  timing settings.
+- **The coordinator** (`coordinator.py`, one `OutdoorUnit` per entry) keeps a `UnitRequest` per
+  head unit: mode, a single `target` for HEAT, COOL and DRY, `low` and `high` for AUTO, and fan
+  and swing. It reads each head unit's climate state as a `UnitReport` (mode, action, room
+  temperature, setpoint, fan, swing). It steps the arbiter every 10 seconds, and shortly after
+  any head unit's state changes or a request changes. It sends a command only when the command
+  changes, or when the head unit still doesn't match it after `adopt_after` seconds. Commands go
+  out as `climate.set_hvac_mode`, `set_temperature`, `set_fan_mode` and `set_swing_mode`, each
+  only for the parts that differ. A head unit is never sent AUTO.
+- **autobot's climate entities** show the requests, and turn user changes into new requests.
+  They sit on the head unit's own device. autobot hides the head unit's entity the first time it
+  takes it over, so dashboards and voice assistants use autobot's; deleting the entry shows it
+  again.
+- **The arbiter** (`arbiter.py`) holds all the policy. It does no I/O, reads no clock and doesn't
+  import Home Assistant, so the tests can step it through hours of simulated time.
+
+Temperatures inside autobot are Celsius. Head-unit states are converted from Home Assistant's
+unit system, and autobot's climate entities say they are Celsius, so Home Assistant converts them
+for display.
+
+Requests are saved in `.storage/autobot.<entry id>`. The arbiter's side and turn timer are not
+saved; after a restart it picks a side by following what the head units are doing.
 
 ## Arbiter rules
+
+The names below are the settings under the entry's **Configure** button:
+
+| Setting | Name here | Default |
+|---|---|---|
+| Shortest turn | `min_run` | 15 min |
+| Longest turn | `max_slice` | 40 min |
+| Hand over after the side is satisfied for | `idle_switch_delay` | 3 min |
+| Switch early when the other side calls this many times harder | `demand_ratio` | 2 |
+| Start calling this far past the setpoint | `start_offset` | 0.5 °C |
+| Smallest gap between the AUTO setpoints | `auto_deadband` | 2 °C |
+| Changeover pause | `changeover_settle` | 60 s |
+| Waiting head units are set to | `idle_action` | off |
+| Demand of a unit in dry mode | `dry_weight` | 0.5 |
+| Adopt changes made with the remote | `adopt_external` | on |
+| Changes count as the remote's this long after autobot's command | `adopt_after` | 30 s |
 
 ### Demand
 
@@ -84,88 +117,43 @@ turns the change into a new request:
 - A setpoint nudge on a unit autobot is running in AUTO moves that side's setpoint (`low` or
   `high`).
 
-Set `adopt_external = false` to have autobot put the head unit back instead.
+Turn off **Adopt changes made with the remote** (`adopt_external`) to have autobot put the head
+unit back instead.
 
 ## Home Assistant entities
 
-For each head unit:
+For each head unit, on the head unit's device:
 
-- `climate.autobot_<id>`: modes off, heat, cool, heat_cool, dry and fan_only, with fan and
-  swing passed through.
-- `binary_sensor.autobot_<id>_waiting`: on while the unit is calling but the outdoor unit is on
-  the other side.
-- Every other entity the board has: its sensors, binary sensors, text sensors, switches,
-  buttons and selects. On esp105 that is the vane selects, compressor frequency, input power,
-  energy, runtime hours, stage, i-see, the Status LEDs switch, the restart buttons and the
-  diagnostics (Wi-Fi signal, uptime, module temperature, ESPHome version, IP address). Each keeps
-  the board's name, icon, device class, unit, category and disabled-by-default flag. State is
-  under `autobot/<id>/entity/<entity id>` and commands under `.../set` (`ON`/`OFF` for a switch,
-  `PRESS` for a button, an option for a select). Commands go straight to the board; the arbiter
-  only cares about the climate entity, and autobot doesn't save these. An entity that disappears
-  from the board (new firmware) is removed from Home Assistant. The board's outside air
-  temperature is the one exception: it shows on the outdoor unit instead (below).
+- A climate entity: modes off, heat, cool, heat_cool, dry and fan_only (heat_cool only if the
+  head unit offers both heat and cool), with the head unit's fan and swing modes and setpoint
+  range. `hvac_action` is `idle` while the unit waits for the outdoor unit, and the `waiting`
+  attribute says so.
+- **Waiting for outdoor unit**: on while the unit is calling but the outdoor unit is on the other
+  side or changing over.
 
-For each outdoor unit:
+The board's other entities (vanes, sensors, switches, buttons, diagnostics) are the ESPHome
+integration's, untouched.
 
-- A mode sensor: `heat`, `cool`, `changing to heat`, `changing to cool` or `undecided`. Its
-  attributes are the heat and cool demand and the list of units waiting.
-- An outside temperature sensor, from the board's `Outside air temperature` sensor. Every head
-  unit on an outdoor unit reports the same reading, so autobot takes it from the first connected
-  unit that has one. The entity appears once a reading arrives, and shows unknown while no unit
-  reports one. On esp105 the board's sensor is disabled by default in Home Assistant, but the
-  board still reads it, so autobot gets it.
+For each outdoor unit, on a device of its own:
 
-All entities are retained MQTT discovery under `homeassistant/` (configurable). State is under
-`autobot/<id>/...`. A will message marks everything unavailable if autobot drops off the broker.
-When Home Assistant restarts (`homeassistant/status` = `online`), autobot republishes everything.
+- **Mode**: `heat`, `cool`, `changing_to_heat`, `changing_to_cool` or `undecided`. Its attributes
+  are the heat and cool demand and the head units waiting.
 
 ## Matter
 
-The plan is to expose the same virtual units to Matter controllers (Apple Home, Google Home,
-SmartThings) as a Matter bridge. Each head unit would be a bridged Room Air Conditioner or
-Thermostat endpoint:
+Home Assistant can share autobot's climate entities with Matter controllers (Apple Home, Google
+Home, SmartThings) through a Matter bridge add-on, which exposes each as a bridged Thermostat:
 
 | Matter (Thermostat cluster) | autobot |
 |---|---|
 | `SystemMode` Off / Heat / Cool / Auto / Dry / FanOnly | `UnitRequest.mode` |
 | `OccupiedHeatingSetpoint`, `OccupiedCoolingSetpoint` | `low`/`target` and `high`/`target` |
 | `MinSetpointDeadBand` | `auto_deadband` |
-| `LocalTemperature` | `UnitReport.current` |
-| `ThermostatRunningState` | the published action (idle while waiting) |
-| Fan Control cluster | `fan` |
+| `LocalTemperature` | the head unit's room temperature |
+| `ThermostatRunningState` | `hvac_action` (idle while waiting) |
 
-The plan is a second frontend inside autobot, built on
-[rs-matter](https://github.com/project-chip/rs-matter), so a single process serves both Home
-Assistant (MQTT) and Matter controllers. The add-on already runs on the host network, which
-Matter needs for mDNS and IPv6. Nothing in the arbiter or the service would change; the frontend
-implements the same `Frontend` trait and sends `Event::Request`s like the MQTT one.
+Matter has no standard attribute for "waiting for the outdoor unit".
 
-Home Assistant could also pick autobot up through its own Matter integration. MQTT stays
-anyway: Matter has no standard attribute for "waiting for the outdoor unit", and Home Assistant
-shows Matter fan control as a separate entity.
-
-A second, separate question is head units that run the esp105 **Matter** firmware (Thread)
-instead of the Wi-Fi firmware. Supporting them would mean a backend that controls them as a
-Matter controller. The `Backend` trait (`report()`, `send()`, the available fan and swing modes)
-is meant to allow that.
-
-## ESPHome API version
-
-autobot uses the `esphome-client` crate with its newest protocol definition, API 1.16, pinned.
-ESPHome 2026.11 speaks API 1.19. The handshake logs a version-mismatch warning, but the messages
-autobot uses are unchanged, and it worked against a 2026.11 device. When the crate adds a newer
-API version, move the `api-1-NN` feature in `Cargo.toml` forward.
-
-ESPHome 2026.11 also leaves `object_id` empty in entity listings, so the optional `climate`
-setting matches the entity's name as well ("Heat pump" or "heat_pump").
-
-## Not handled yet
-
-- Arbiter timing state (current side, time on it) is not saved. After a restart autobot follows
-  what the head units are doing, which is safe, but the current turn's timer starts over.
-- An outdoor unit that autobot doesn't fully control (a head unit without an esp105) is invisible
-  to the arbiter. That unit can still claim the outdoor unit for the other side.
-- Defrost is reported as an action but doesn't change any decision.
-- Climate entities with two setpoints (low/high) aren't driven properly: autobot only sets a
-  single target. The esp105's cn105 climate has one setpoint, so this only affects other
-  boards.
+Head units running the esp105 **Matter** firmware (Thread) instead of the Wi-Fi firmware show up
+in Home Assistant as Matter climate entities. autobot can drive those the same way, since it only
+uses climate services.

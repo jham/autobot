@@ -1,7 +1,9 @@
 # autobot
 
-autobot coordinates AUTO mode across the head units that share one Mitsubishi multi-split
-outdoor unit. Each head unit has an [esp105](../esp105) board on its CN105 port.
+autobot is a Home Assistant integration that coordinates AUTO mode across the head units sharing
+one Mitsubishi multi-split outdoor unit. Each head unit has an [esp105](../esp105) board on its
+CN105 port, added to Home Assistant with the ESPHome integration. Any climate entity works,
+though; autobot only uses Home Assistant's climate services.
 
 ## The problem
 
@@ -12,8 +14,9 @@ decides which room gets served or for how long.
 
 ## What autobot does
 
-autobot connects to every esp105 board and shows Home Assistant one climate entity per head unit
-(a 1:1 mapping). Each entity offers `off`, `heat`, `cool`, `heat_cool`, `dry` and `fan_only`.
+You add one autobot entry per outdoor unit and pick the climate entities of its head units.
+For each head unit, autobot adds its own climate entity on the same device and hides the head
+unit's. The new entity offers `off`, `heat`, `cool`, `heat_cool`, `dry` and `fan_only`.
 `heat_cool` is autobot's AUTO mode, with a low and a high setpoint.
 
 For each outdoor unit, autobot:
@@ -22,100 +25,88 @@ For each outdoor unit, autobot:
 2. **Never sends AUTO to a head unit.** On the heat side, an AUTO unit runs HEAT at its low
    setpoint. On the cool side, it runs COOL at its high setpoint. So every head unit on an
    outdoor unit always runs in the same direction.
-3. **Takes turns when rooms disagree.** It stays on a side for at least `min_run` (15 min). It
-   switches early only if the waiting side calls at least twice as hard. Otherwise it switches
-   after `max_slice` (40 min), so neither side waits forever. With no demand anywhere, it stays
-   on its current side.
-4. **Parks every unit before a changeover.** For `changeover_settle` (60 s) all units are set to
-   `idle_action` (off, or fan), so the outdoor unit never sees a mix of heat and cool calls.
+3. **Takes turns when rooms disagree.** It stays on a side for at least the shortest turn
+   (15 min). It switches early only if the waiting side calls at least twice as hard. Otherwise
+   it switches after the longest turn (40 min), so neither side waits forever. With no demand
+   anywhere, it stays on its current side.
+4. **Parks every unit before a changeover.** For the changeover pause (60 s) all units are set
+   to off (or fan), so the outdoor unit never sees a mix of heat and cool calls.
 5. **Parks units in explicit HEAT, COOL or DRY when the outdoor unit is on the other side.**
-   They wait their turn and show as `idle`. A "Waiting for outdoor unit" sensor turns on.
+   They wait their turn and show as `idle`, and their "Waiting for outdoor unit" sensor turns on.
 6. **Picks up changes made at the head unit.** If someone uses the IR remote, autobot adopts the
-   new setting instead of overriding it (`adopt_external`).
+   new setting instead of overriding it.
 
-On first start, each unit takes its setting from what its head unit is doing, so starting autobot
-changes nothing. Settings are saved to `autobot-state.json`.
+When autobot first takes over a head unit, it starts from what that head unit is doing, so adding
+autobot changes nothing. Settings are kept in Home Assistant's `.storage`.
+
+Everything else on the board (vanes, sensors, switches, firmware updates) stays as the ESPHome
+integration shows it.
 
 The rules are explained in more detail in [docs/design.md](docs/design.md). The code is in
-[`src/arbiter.rs`](src/arbiter.rs), which does no I/O and is covered by
-[`tests/arbiter.rs`](tests/arbiter.rs).
+[`arbiter.py`](custom_components/autobot/arbiter.py), which does no I/O and is covered by
+[`tests/test_arbiter.py`](tests/test_arbiter.py).
 
-autobot is a single Rust binary. It runs as a Home Assistant add-on, or on its own anywhere
-that can reach the boards and an MQTT broker.
+## Install
+
+With [HACS](https://hacs.xyz): **HACS → ⋮ → Custom repositories**, add this repository's URL as
+an integration, then install **autobot** and restart Home Assistant.
+
+By hand: copy `custom_components/autobot` into your Home Assistant config's
+`custom_components/` and restart.
+
+Then **Settings → Devices & services → Add integration → autobot**. Name the outdoor unit and pick
+its head units. Add one entry per outdoor unit. The timing settings are under the entry's
+**Configure** button.
+
+To stop using autobot, delete its entry. The head units' own climate entities are shown again.
+
+## Entities
+
+For each head unit, on the head unit's own device:
+
+- A climate entity, with autobot's AUTO. Its `waiting` attribute and `hvac_action` (`idle` while
+  waiting) show when the room is waiting for the outdoor unit.
+- **Waiting for outdoor unit**, a binary sensor.
+
+For each outdoor unit, on a device of its own:
+
+- **Mode**: `heat`, `cool`, `changing_to_heat`, `changing_to_cool` or `undecided`. Its attributes
+  are the heat and cool demand and the head units waiting.
 
 ## Layout
 
 | Path | What it is |
 |---|---|
-| `src/arbiter.rs` | The time-sharing logic. Pure functions of time, requests and reports. |
-| `src/model.rs` | Shared data types (modes, requests, reports, commands). |
-| `src/service.rs` | The main loop. Saves settings, adopts remote changes, sends commands. |
-| `src/backends/esphome.rs` | Talks to esp105 boards running the Wi-Fi firmware (ESPHome native API, via the `esphome-client` crate). |
-| `src/frontends/mqtt_ha.rs` | Home Assistant entities over MQTT discovery. |
-| `src/config.rs` | Loads `autobot.toml`, or the add-on's `/data/options.json` (same shape). |
-| `src/supervisor.rs` | Gets the MQTT broker's details from the Home Assistant Supervisor. |
-| `addon/` | The Home Assistant add-on: manifest, Dockerfile, docs. |
-| `config.example.toml` | Every option, with comments. |
-
-## As a Home Assistant add-on
-
-1. In Home Assistant, go to **Settings → Add-ons → Add-on Store → ⋮ → Repositories** and add
-   this repository's URL.
-2. Install **autobot**.
-3. Fill in the outdoor units and head units on the **Configuration** tab. The
-   **Documentation** tab explains each option.
-
-You need the Mosquitto broker add-on. autobot gets the broker's details from the Supervisor.
-
-The add-on pulls a prebuilt image (`ghcr.io/jham/autobot-{arch}`, for `amd64` and `aarch64`).
-CI builds and pushes it when a `v*` tag is pushed. The tag must match the version in
-`Cargo.toml` and `addon/config.yaml`.
-
-## On its own
-
-You need Rust 1.88 or newer.
-
-```bash
-cp config.example.toml autobot.toml
-```
-
-Edit `autobot.toml`:
-- Add one `[[outdoor]]` per outdoor unit.
-- Under each, add one `[[outdoor.unit]]` per head unit piped to it. Each unit needs its board's
-  address and `api_encryption_key`.
-- Fill in `[mqtt]` with your broker's details.
-
-```bash
-cargo run --release -- -c autobot.toml --check
-```
-
-```bash
-cargo run --release -- -c autobot.toml
-```
-
-Or build the add-on image and run it with `-c /config/autobot.toml`.
-
-**Either way, remove the esp105 boards from Home Assistant's ESPHome integration** (or never
-add them). Otherwise HA and autobot both write the same climate entity and override each other.
-autobot passes through every other entity on the board (vanes, sensors, switches, buttons), so
-nothing is lost by leaving the boards out of the ESPHome integration.
+| `custom_components/autobot/arbiter.py` | The time-sharing logic. Pure functions of time, requests and reports. |
+| `custom_components/autobot/coordinator.py` | Runs the arbiter for one outdoor unit: reads the head units, saves settings, adopts remote changes, sends commands. |
+| `custom_components/autobot/climate.py` | autobot's climate entity for each head unit. |
+| `custom_components/autobot/binary_sensor.py`, `sensor.py` | The waiting and mode sensors. |
+| `custom_components/autobot/config_flow.py` | Adding an outdoor unit, and its settings. |
 
 ## Tests
 
 ```bash
-cargo test
+uv run pytest
+```
+
+```bash
+uv run ruff check .
 ```
 
 ## Status
 
-- **Unit tests:** the arbiter, the service, config loading and message conversion.
-- **Tried against a stand-in board:** a fake device built with ESPHome 2026.11's `host`
-  platform, plus a local MQTT broker. That covered the Noise-encrypted connection, entity
-  listing, state updates, commands from the Home Assistant side, and reconnecting after the
-  device went away.
-- **Not yet tried:** real esp105 boards, a real outdoor unit, the add-on image (no Docker on the
-  development Mac), or a real Home Assistant.
-- **Matter:** there is no frontend yet; the plan is in [docs/design.md](docs/design.md#matter).
+- **Unit tests:** the arbiter on its own, and the integration in Home Assistant against fake
+  climate entities (setup, hiding, AUTO and turn-taking, parking, adopting remote changes,
+  restarts).
+- **Tried end to end:** Home Assistant 2026.10 with its ESPHome integration, talking to two
+  stand-in boards built with ESPHome's `host` platform. Each ran the real cn105 component
+  against esp105's `cn105_sim` simulated indoor unit, over a pseudo-terminal pair.
+- **Not yet tried:** real esp105 boards on a real outdoor unit.
+- **Matter:** Home Assistant can share autobot's climate entities with Matter controllers through
+  a Matter bridge; see [docs/design.md](docs/design.md#matter).
+
+The Rust version (an add-on that talked to the boards and to Home Assistant over MQTT) is at the
+`checkpoint-rust` tag.
 
 ## License
 

@@ -1,0 +1,83 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Outdoor unit",
+        "description": "One entry per outdoor unit. Pick the climate entities of every head unit piped to it. autobot adds its own climate entity for each, with a real AUTO mode, and hides the head unit's. The tuning is under Configure afterwards.",
+        "data": {
+          "name": "Name",
+          "units": "Head units"
+        }
+      }
+    },
+    "error": {
+      "no_units": "Pick at least one head unit.",
+      "unit_in_use": "A head unit can only belong to one outdoor unit.",
+      "bad_tuning": "Longest turn must be at least the shortest turn."
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Outdoor unit",
+        "data": {
+          "units": "Head units",
+          "min_run_min": "Shortest turn",
+          "max_slice_min": "Longest turn",
+          "idle_switch_delay_min": "Hand over after the side is satisfied for",
+          "demand_ratio": "Switch early when the other side calls this many times harder",
+          "start_offset": "Start calling this far past the setpoint",
+          "auto_deadband": "Smallest gap between the AUTO setpoints",
+          "changeover_settle": "Changeover pause",
+          "idle_action": "Waiting head units are set to",
+          "dry_weight": "Demand of a unit in dry mode",
+          "adopt_external": "Adopt changes made with the remote",
+          "adopt_after": "Changes count as the remote's this long after autobot's command"
+        },
+        "data_description": {
+          "min_run_min": "Once on a side, stay at least this long, unless that side stops calling.",
+          "max_slice_min": "When both sides keep calling, switch after this long so neither waits forever.",
+          "changeover_settle": "Every head unit is parked this long before the outdoor unit changes side, so it never sees heat and cool at once.",
+          "adopt_external": "Off: autobot puts the head unit back to what it was set to."
+        }
+      }
+    },
+    "error": {
+      "no_units": "Pick at least one head unit.",
+      "unit_in_use": "A head unit can only belong to one outdoor unit.",
+      "bad_tuning": "Longest turn must be at least the shortest turn."
+    }
+  },
+  "selector": {
+    "idle_action": {
+      "options": {
+        "off": "Off",
+        "fan": "Fan"
+      }
+    }
+  },
+  "entity": {
+    "binary_sensor": {
+      "waiting": {
+        "name": "Waiting for outdoor unit"
+      }
+    },
+    "sensor": {
+      "outdoor_mode": {
+        "name": "Mode",
+        "state": {
+          "heat": "Heat",
+          "cool": "Cool",
+          "changing_to_heat": "Changing to heat",
+          "changing_to_cool": "Changing to cool",
+          "undecided": "Undecided"
+        },
+        "state_attributes": {
+          "heat_demand": { "name": "Heat demand" },
+          "cool_demand": { "name": "Cool demand" },
+          "waiting": { "name": "Waiting" }
+        }
+      }
+    }
+  }
+}

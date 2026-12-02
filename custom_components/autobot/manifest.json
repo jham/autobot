@@ -1,0 +1,13 @@
+{
+  "domain": "autobot",
+  "name": "autobot",
+  "codeowners": ["@jham"],
+  "config_flow": true,
+  "dependencies": ["climate"],
+  "documentation": "https://github.com/jham/autobot",
+  "integration_type": "helper",
+  "iot_class": "calculated",
+  "issue_tracker": "https://github.com/jham/autobot/issues",
+  "requirements": [],
+  "version": "0.1.0"
+}
